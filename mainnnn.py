@@ -94,17 +94,23 @@ def data_process(dataset_num, show = False):
 
 
 def run(input_data, solver_params,extra_arguments):
+    """
 
-    # this line is for test and it should be changed for general input_data
-    # Q = np.array(
-    #     [
-    #         [-10.0, 19.7365809, 19.7365809, 5.42015853, 5.42015853],
-    #         [19.7365809, -10.0, 20.67626392, 0.17675796, 0.85604541],
-    #         [19.7365809, 20.67626392, -10.0, 0.85604541, 0.17675796],
-    #         [5.42015853, 0.17675796, 0.85604541, -10.0, 0.32306662],
-    #         [5.42015853, 0.85604541, 0.17675796, 0.32306662, -10.0],
-    #     ]
-    # )
+        :param input_data: the address of input.json file
+        :param solver_params: param
+        :return:
+        """
+
+    ################ Read the input.json dataset
+    file_name = input_data
+
+    with open(file_name, 'r') as json_file:
+        dataset_dict = json.load(json_file)
+
+    n_row, n_col = dataset_dict['grid_size']
+    Q = np.array(dataset_dict['Q_matrix'])
+    wind_strength = dataset_dict['wind_strength']
+    ###################################################
 
     if solver_params is None:
         solver_params = {
@@ -132,39 +138,125 @@ def run(input_data, solver_params,extra_arguments):
     #     costs.append(cost)
     # zipped = zip(bitstrings, costs)
     # sort_zipped = sorted(zipped, key=lambda x: x[1])
+    #
+    # shape = (len(Q), 2)
+    #
+    # np.random.seed(0)
+    # x0 = np.random.random(shape).flatten()
+    # res = minimize(
+    #     evaluate_mapping,
+    #     x0,
+    #     args=(Q, shape),
+    #     method="Nelder-Mead",
+    #     tol=1e-6,
+    #     options={"maxiter": 200000, "maxfev": None},
+    # )
+    # coords = np.reshape(res.x, (len(Q), 2))
+    # d_min = np.min(pdist(coords))
+    # print(d_min)
+    # coords *= 5/d_min
+    # qubits = dict(enumerate(coords))
+    # reg = Register(qubits)
+    ######################################### ADDING Register ######################################
+    costs = []
+    np.random.seed(0)
+    # initial guess is important!
+    # x0 = np.random.random(len(Q) * 2) # random doesn't get close to the actual Qubo not good
+
+    grid = create_grid(n_row, n_col)
+
+    initial_coords = []
+    for i in range(grid.shape[0]):
+        for j in range(grid.shape[1]):
+            x_0, y_0 = i, j
+            initial_coords.append([9 * x_0, 9 * y_0])
+    x0 = np.array(initial_coords, dtype=float).flatten()
 
     shape = (len(Q), 2)
-
-    np.random.seed(0)
-    x0 = np.random.random(shape).flatten()
     res = minimize(
         evaluate_mapping,
         x0,
         args=(Q, shape),
-        method="Nelder-Mead",
+        method="Powell",
         tol=1e-6,
         options={"maxiter": 200000, "maxfev": None},
     )
     coords = np.reshape(res.x, (len(Q), 2))
-    d_min = np.min(pdist(coords))
-    coords *= 5/d_min
+    # rescaling the distance
+    coords *= 5 / np.min(pdist(coords))
+
     qubits = dict(enumerate(coords))
     reg = Register(qubits)
+    #################################  Parametrize Sequence  ################################
+    int_matrix = squareform(DigitalAnalogDevice.interaction_coeff / pdist(coords) ** 6)
 
-    T = 4000  # time in ns, we choose a time long enough to ensure the propagation of information in the system
-    adiabatic_pulse = Pulse(
-        InterpolatedWaveform(T, [1e-9, Omega_max, 1e-9]),
-        InterpolatedWaveform(T, [delta_0, 0, delta_f]),
-        0,
+    # We choose a median value between the min and the max
+    Omega = np.median(int_matrix[int_matrix > 0].flatten())
+
+    flip_Q_diag = - np.diagonal(Q)
+    # we use the experimental QUBO to rescale the diagonal and obtain the detuning value
+    # delta_f = 2*np.max(flip_Q_diag)/np.max(Q) * np.max(int_matrix) #final detuning
+    delta_f = 2
+    delta_0 = -delta_f  # initial detuning, has to be negative.
+
+    # parameters of the pulse, which is a rise-sweep-fall
+    rise_duration = 800  # rise of the laser's power, in nanoseconds
+    fall_duration = 800  # fall of the laser's power, in nanoseconds
+    sweep_duration = 3000  # duration in nanoseconds of the detuning sweep
+
+    # define the sequence object
+    parametrized_seq = Sequence(reg, DigitalAnalogDevice)
+
+    omega_param = parametrized_seq.declare_variable('omega')
+    delta_param = parametrized_seq.declare_variable('detuning')
+
+    rise = Pulse.ConstantDetuning(
+        RampWaveform(rise_duration, 0.0, omega_param), delta_0, 0.0
+    )
+    sweep = Pulse.ConstantAmplitude(
+        omega_param, RampWaveform(sweep_duration, delta_0, delta_param), 0.0
+    )
+    fall = Pulse.ConstantDetuning(
+        RampWaveform(fall_duration, omega_param, 0.0), delta_param, 0.0
     )
 
-    seq = Sequence(reg,  pulser.MockDevice)
-    seq.declare_channel("ising", "rydberg_global")
-    seq.add(adiabatic_pulse, "ising")
+    parametrized_seq.declare_channel("ising", "rydberg_global")
+    parametrized_seq.add(rise, "ising")
+    parametrized_seq.add(sweep, "ising")
+    parametrized_seq.add(fall, "ising")
+
+
+######################################Non-Parametrize Sequence####################################
+    # T = 4000  # time in ns, we choose a time long enough to ensure the propagation of information in the system
+    # adiabatic_pulse = Pulse(
+    #     InterpolatedWaveform(T, [1e-9, Omega_max, 1e-9]),
+    #     InterpolatedWaveform(T, [delta_0, 0, delta_f]),
+    #     0,
+    # )
+    #
+    # seq = Sequence(reg,  pulser.MockDevice)
+    # seq.declare_channel("ising", "rydberg_global")
+    # seq.add(adiabatic_pulse, "ising")
 
     ############################ FOR LOCAL SIMULATION ############################
+    # simul = QutipEmulator.from_sequence(seq)
+    # results = simul.run()
+
+    seq = parametrized_seq.build(omega=2 * 2 * np.pi, detuning=delta_f)
     simul = QutipEmulator.from_sequence(seq)
-    results = simul.run()
+    results = simul.run(progress_bar=True)
+    N_samples = 1000
+    # counter of the solutions
+    count_dict = results.sample_final_state(N_samples=N_samples)
+    # then, filter the solutions and keep only the most frequents (for plotting purposes)
+    most_freq = {k: v / N_samples for k, v in count_dict.items() if v > 0.005 * N_samples}
+    # then,sort the remaining bitstrings in order of frequency
+    sorted_dict = dict(sorted(most_freq.items(), key=lambda item: item[1], reverse=True))
+
+    df_list = [200, 300, 400, 500, 600]
+    average_n = np.zeros(len(df_list))
+    max_power = np.zeros(len(df_list))
+
     ##############################################################################
     ########### THE CURRENT SOLVER IS CREATED FOR ONLY LOCAL SIMULATION ##########     
     ### PLEASE, VISIT THE EXAMPLES AND THE DOCUMENTATION FOR REMOTE SIMULATION ###
